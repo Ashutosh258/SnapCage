@@ -1,0 +1,27 @@
+# Runs sandboxd in a container that drives the host Docker daemon.
+#
+# Sandboxes are *sibling* containers created by the host daemon, so bind-mount
+# sources must be host paths. SANDBOXD_HOST_DATA_DIR tells sandboxd how the
+# daemon sees ./data (it sees it as /data itself).
+#
+#   docker compose up --build
+#   curl -X POST localhost:8080/v1/sessions
+#
+# Security note: mounting the Docker socket gives sandboxd root-equivalent
+# control of the host. That is inherent to a Docker-based control plane; the
+# *sandboxes* never get the socket.
+services:
+  sandboxd:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      SANDBOXD_ADDR: ":8080"
+      SANDBOXD_DATA_DIR: /data
+      SANDBOXD_HOST_DATA_DIR: ${SANDBOXD_HOST_DATA_DIR:-${PWD}/data}
+      SANDBOXD_IMAGE: python:3.12-alpine
+      SANDBOXD_CONTAINER_USER: ""
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+    restart: unless-stopped
