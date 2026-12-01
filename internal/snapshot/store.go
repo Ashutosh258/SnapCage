@@ -42,8 +42,9 @@ var (
 
 // Session is a sandbox with its own isolated database.
 type Session struct {
-	ID        string    `json:"id"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string     `json:"id"`
+	CreatedAt time.Time  `json:"created_at"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
 }
 
 // Snapshot is an immutable copy of a session's database.
@@ -130,6 +131,19 @@ BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 `)
+	if err != nil {
+		return err
+	}
+	// Stage 2: soft-delete marker. Added with ALTER so Stage 1 meta.db files
+	// upgrade in place.
+	var has int
+	if err := s.meta.QueryRowContext(ctx,
+		`SELECT count(*) FROM pragma_table_info('sessions') WHERE name = 'deleted_at'`).Scan(&has); err != nil {
+		return err
+	}
+	if has == 0 {
+		_, err = s.meta.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN deleted_at TEXT`)
+	}
 	return err
 }
 
@@ -162,20 +176,84 @@ func (s *Store) CreateSession(ctx context.Context) (Session, error) {
 	return sess, nil
 }
 
-// GetSession returns ErrNotFound for unknown or malformed IDs.
+// GetSession returns a live session, or ErrNotFound for unknown, malformed
+// or deleted IDs.
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
+	sess, err := s.LookupSession(ctx, id)
+	if err == nil && sess.DeletedAt != nil {
+		return Session{}, ErrNotFound
+	}
+	return sess, err
+}
+
+// LookupSession is like GetSession but also returns deleted sessions, whose
+// audit trail outlives them.
+func (s *Store) LookupSession(ctx context.Context, id string) (Session, error) {
 	if !validID(id, "ses") {
 		return Session{}, ErrNotFound
 	}
 	var created string
-	err := s.meta.QueryRowContext(ctx, `SELECT created_at FROM sessions WHERE id = ?`, id).Scan(&created)
+	var deleted sql.NullString
+	err := s.meta.QueryRowContext(ctx, `SELECT created_at, deleted_at FROM sessions WHERE id = ?`, id).Scan(&created, &deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNotFound
 	}
 	if err != nil {
 		return Session{}, err
 	}
-	return Session{ID: id, CreatedAt: parseTime(created)}, nil
+	sess := Session{ID: id, CreatedAt: parseTime(created)}
+	if deleted.Valid {
+		t := parseTime(deleted.String)
+		sess.DeletedAt = &t
+	}
+	return sess, nil
+}
+
+// DeleteSession marks a session deleted in meta.db, drops its snapshot rows,
+// and removes its workspace and snapshot files from disk. The session row is
+// kept (soft delete) so the append-only audit log keeps a valid reference.
+//
+// The DB is marked first: once that commits, every lookup returns
+// ErrNotFound, so a failure while removing files can leave orphaned bytes on
+// disk but never a half-alive session.
+func (s *Store) DeleteSession(ctx context.Context, id string) (Session, error) {
+	sess, err := s.GetSession(ctx, id)
+	if err != nil {
+		return Session{}, err
+	}
+	now := s.now()
+	tx, err := s.meta.BeginTx(ctx, nil)
+	if err != nil {
+		return Session{}, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE sessions SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, fmtTime(now), id)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 0 {
+			err = ErrNotFound // lost a race with another delete
+		}
+	}
+	if err == nil {
+		_, err = tx.ExecContext(ctx, `DELETE FROM snapshots WHERE session_id = ?`, id)
+	}
+	if err != nil {
+		tx.Rollback()
+		return Session{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Session{}, err
+	}
+	sess.DeletedAt = &now
+	if err := os.RemoveAll(filepath.Join(s.dataDir, "sessions", id)); err != nil {
+		return sess, fmt.Errorf("session deleted but files remain: %w", err)
+	}
+	return sess, nil
+}
+
+// CountActiveSessions returns the number of sessions not yet deleted.
+func (s *Store) CountActiveSessions(ctx context.Context) (int, error) {
+	var n int
+	err := s.meta.QueryRowContext(ctx, `SELECT count(*) FROM sessions WHERE deleted_at IS NULL`).Scan(&n)
+	return n, err
 }
 
 // ApplySQL runs trusted SQL (e.g. a seed script) against the live state DB

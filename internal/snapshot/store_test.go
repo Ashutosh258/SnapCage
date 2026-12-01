@@ -6,7 +6,7 @@ import (
 	"os"
 	"testing"
 
-	"snapcage/internal/testutil"
+	"github.com/Ashutosh258/SnapCage/internal/testutil"
 )
 
 const seed = `
@@ -214,5 +214,42 @@ func TestStorePersistsAcrossReopen(t *testing.T) {
 	defer s2.Close()
 	if _, err := s2.GetSnapshot(ctx, sess.ID, snap.ID); err != nil {
 		t.Fatalf("snapshot lost after reopen: %v", err)
+	}
+}
+
+func TestDeleteSessionSoftDeletesAndRemovesFiles(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	keep := newSeededSession(t, s)
+	gone := newSeededSession(t, s)
+	snap, err := s.CreateSnapshot(ctx, gone.ID, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := s.DeleteSession(ctx, gone.ID)
+	if err != nil || deleted.DeletedAt == nil {
+		t.Fatalf("delete: %+v %v", deleted, err)
+	}
+	if _, err := s.GetSession(ctx, gone.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetSession after delete: %v", err)
+	}
+	if l, err := s.LookupSession(ctx, gone.ID); err != nil || l.DeletedAt == nil {
+		t.Fatalf("LookupSession after delete: %+v %v", l, err)
+	}
+	if _, err := s.GetSnapshot(ctx, gone.ID, snap.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("snapshot survived delete: %v", err)
+	}
+	if _, err := os.Stat(s.WorkspaceDir(gone.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("workspace survived delete: %v", err)
+	}
+	if _, err := s.DeleteSession(ctx, gone.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("double delete: %v", err)
+	}
+	if n, _ := s.CountActiveSessions(ctx); n != 1 {
+		t.Fatalf("active sessions = %d, want 1", n)
+	}
+	if u, _ := counts(t, s, keep.ID); u != 3 {
+		t.Fatalf("other session affected: users=%d", u)
 	}
 }

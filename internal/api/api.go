@@ -9,35 +9,52 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
-	"snapcage/internal/session"
+	"github.com/Ashutosh258/SnapCage/internal/metrics"
+	"github.com/Ashutosh258/SnapCage/internal/session"
 )
 
 const maxBodyBytes = 1 << 20
 
 // Handler wires routes to a session.Manager.
 type Handler struct {
-	mgr *session.Manager
-	log *slog.Logger
+	mgr     *session.Manager
+	log     *slog.Logger
+	metrics *metrics.Metrics
 }
 
-// New returns an http.Handler with all /v1 routes registered.
-func New(mgr *session.Manager, log *slog.Logger) http.Handler {
+// New returns an http.Handler with all /v1 routes registered. log and mt may
+// be nil; with a non-nil mt, GET /metrics serves Prometheus metrics.
+func New(mgr *session.Manager, log *slog.Logger, mt *metrics.Metrics) http.Handler {
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	h := &Handler{mgr: mgr, log: log}
+	h := &Handler{mgr: mgr, log: log, metrics: mt}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	if mt != nil {
+		mux.Handle("GET /metrics", mt.Handler())
+	}
 	mux.HandleFunc("POST /v1/sessions", h.createSession)
+	mux.HandleFunc("DELETE /v1/sessions/{id}", h.deleteSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/exec", h.exec)
 	mux.HandleFunc("POST /v1/sessions/{id}/rollback/{snapshot_id}", h.rollback)
 	mux.HandleFunc("GET /v1/sessions/{id}/audit", h.audit)
 	mux.HandleFunc("GET /v1/sessions/{id}/snapshots", h.snapshots)
 	return h.logRequests(mux)
+}
+
+func (h *Handler) deleteSession(w http.ResponseWriter, r *http.Request) {
+	res, err := h.mgr.DeleteSession(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) createSession(w http.ResponseWriter, r *http.Request) {
@@ -114,6 +131,13 @@ func (h *Handler) logRequests(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 		start := time.Now()
 		next.ServeHTTP(sw, r)
+		// ServeMux records the matched pattern on r; using it (not the raw
+		// path) keeps the metric's label cardinality bounded.
+		route := r.Pattern
+		if route == "" {
+			route = "unmatched"
+		}
+		h.metrics.ObserveHTTP(route, strconv.Itoa(sw.status))
 		h.log.Info("http", "method", r.Method, "path", r.URL.Path, "status", sw.status, "ms", time.Since(start).Milliseconds())
 	})
 }

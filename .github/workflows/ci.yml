@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: vet, race tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Fail (don't skip) the Docker integration tests if the daemon is missing.
+      SNAPCAGE_REQUIRE_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt on:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: Pre-pull sandbox image
+        run: docker pull python:3.12-alpine
+
+      # Unit tests, fake-runner API/MCP tests, and real-Docker integration
+      # tests (destructive SQL + rollback, sleep-30 timeout, OOM, no network).
+      - name: go test -race
+        run: go test -race -count=1 -timeout 15m ./...
+
+      - name: Benchmarks (smoke run)
+        run: go test -run='^$' -bench=. -benchtime=3x -benchmem ./internal/snapshot

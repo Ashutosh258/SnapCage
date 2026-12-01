@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"snapcage/internal/runtime"
-	"snapcage/internal/testutil"
+	"github.com/Ashutosh258/SnapCage/internal/runtime"
+	"github.com/Ashutosh258/SnapCage/internal/testutil"
 )
 
 const img = "python:3.12-alpine"

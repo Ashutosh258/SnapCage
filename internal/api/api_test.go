@@ -10,11 +10,12 @@ import (
 	"testing"
 	"time"
 
-	"snapcage/internal/api"
-	"snapcage/internal/runtime"
-	"snapcage/internal/session"
-	"snapcage/internal/snapshot"
-	"snapcage/internal/testutil"
+	"github.com/Ashutosh258/SnapCage/internal/api"
+	"github.com/Ashutosh258/SnapCage/internal/metrics"
+	"github.com/Ashutosh258/SnapCage/internal/runtime"
+	"github.com/Ashutosh258/SnapCage/internal/session"
+	"github.com/Ashutosh258/SnapCage/internal/snapshot"
+	"github.com/Ashutosh258/SnapCage/internal/testutil"
 )
 
 const sandboxImage = "python:3.12-alpine"
@@ -27,8 +28,10 @@ INSERT INTO invoices(user_id, cents) VALUES (1, 1000), (1, 2500), (2, 990), (3, 
 `
 
 type env struct {
-	srv   *httptest.Server
-	store *snapshot.Store
+	srv     *httptest.Server
+	store   *snapshot.Store
+	mgr     *session.Manager
+	metrics *metrics.Metrics
 }
 
 func newEnv(t *testing.T, runner runtime.Runner) *env {
@@ -39,9 +42,11 @@ func newEnv(t *testing.T, runner runtime.Runner) *env {
 	}
 	cfg := session.DefaultConfig()
 	cfg.Image = sandboxImage
-	srv := httptest.NewServer(api.New(session.NewManager(store, runner, cfg), nil))
+	mt := metrics.New()
+	mgr := session.NewManager(store, runner, cfg, session.WithMetrics(mt))
+	srv := httptest.NewServer(api.New(mgr, nil, mt))
 	t.Cleanup(func() { srv.Close(); store.Close() })
-	return &env{srv: srv, store: store}
+	return &env{srv: srv, store: store, mgr: mgr, metrics: mt}
 }
 
 func (e *env) do(t *testing.T, method, path string, body any, wantStatus int, out any) {

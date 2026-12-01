@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	goruntime "runtime"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -36,6 +38,17 @@ func DefaultLimits() Limits {
 		Timeout:     10 * time.Second,
 		MaxOutput:   1 << 20,
 	}
+}
+
+// HostUser returns "uid:gid" of the current process on Unix, so sandboxes can
+// write a bind-mounted workspace owned by that user despite CapDrop=ALL. On
+// Windows (Docker Desktop) uids do not apply to bind mounts, so it returns ""
+// and the image default is used.
+func HostUser() string {
+	if goruntime.GOOS == "windows" || os.Getuid() < 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 }
 
 // Mount is a host directory exposed inside the sandbox.

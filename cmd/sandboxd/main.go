@@ -11,14 +11,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	goruntime "runtime"
 	"syscall"
 	"time"
 
-	"snapcage/internal/api"
-	"snapcage/internal/runtime"
-	"snapcage/internal/session"
-	"snapcage/internal/snapshot"
+	"github.com/Ashutosh258/SnapCage/internal/api"
+	"github.com/Ashutosh258/SnapCage/internal/metrics"
+	"github.com/Ashutosh258/SnapCage/internal/runtime"
+	"github.com/Ashutosh258/SnapCage/internal/session"
+	"github.com/Ashutosh258/SnapCage/internal/snapshot"
 )
 
 func main() {
@@ -34,7 +34,7 @@ func run() error {
 		addr     = flag.String("addr", env("SANDBOXD_ADDR", ":8080"), "listen address")
 		dataDir  = flag.String("data-dir", env("SANDBOXD_DATA_DIR", "./data"), "directory for session DBs, snapshots and metadata")
 		hostData = flag.String("host-data-dir", env("SANDBOXD_HOST_DATA_DIR", ""), "data dir as seen by the Docker daemon (set when sandboxd runs in a container)")
-		user     = flag.String("container-user", env("SANDBOXD_CONTAINER_USER", defaultUser()), "uid:gid for sandbox processes")
+		user     = flag.String("container-user", env("SANDBOXD_CONTAINER_USER", cfg.ContainerUser), "uid:gid for sandbox processes")
 	)
 	flag.StringVar(&cfg.Image, "image", env("SANDBOXD_IMAGE", cfg.Image), "sandbox container image")
 	flag.DurationVar(&cfg.Defaults.Timeout, "timeout", cfg.Defaults.Timeout, "default per-command timeout")
@@ -73,10 +73,11 @@ func run() error {
 		return err
 	}
 
-	mgr := session.NewManager(store, docker, cfg)
+	mt := metrics.New()
+	mgr := session.NewManager(store, docker, cfg, session.WithMetrics(mt))
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           api.New(mgr, log),
+		Handler:           api.New(mgr, log, mt),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -105,14 +106,4 @@ func env(key, def string) string {
 		return v
 	}
 	return def
-}
-
-// defaultUser runs sandboxes as the invoking user on Linux/macOS so they can
-// write the bind-mounted workspace despite CapDrop=ALL. On Windows (Docker
-// Desktop) uids do not apply to bind mounts, so the image default is used.
-func defaultUser() string {
-	if goruntime.GOOS == "windows" || os.Getuid() < 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 }

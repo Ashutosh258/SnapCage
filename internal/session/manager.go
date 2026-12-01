@@ -12,8 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"snapcage/internal/runtime"
-	"snapcage/internal/snapshot"
+	"github.com/Ashutosh258/SnapCage/internal/metrics"
+	"github.com/Ashutosh258/SnapCage/internal/runtime"
+	"github.com/Ashutosh258/SnapCage/internal/snapshot"
 )
 
 // Re-exported so callers (the HTTP layer) need only this package's errors.
@@ -47,39 +48,111 @@ type Config struct {
 // DefaultConfig is used by cmd/sandboxd unless overridden by flags.
 func DefaultConfig() Config {
 	return Config{
-		Image:      "python:3.12-alpine",
-		Defaults:   runtime.DefaultLimits(),
-		MaxTimeout: 120 * time.Second,
-		MaxMemory:  1 << 30,
-		MaxCPUs:    2,
+		Image:         "python:3.12-alpine",
+		Defaults:      runtime.DefaultLimits(),
+		MaxTimeout:    120 * time.Second,
+		MaxMemory:     1 << 30,
+		MaxCPUs:       2,
+		ContainerUser: runtime.HostUser(),
 	}
 }
 
 // Manager serialises all work on a given session; different sessions proceed
 // in parallel.
 type Manager struct {
-	store  *snapshot.Store
-	runner runtime.Runner
-	cfg    Config
+	store   *snapshot.Store
+	runner  runtime.Runner
+	cfg     Config
+	metrics *metrics.Metrics // nil = no instrumentation
 
 	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	locks map[string]*sessionLock
 }
 
-func NewManager(store *snapshot.Store, runner runtime.Runner, cfg Config) *Manager {
-	return &Manager{store: store, runner: runner, cfg: cfg, locks: map[string]*sync.Mutex{}}
+// sessionLock is reference-counted: an entry lives in Manager.locks only while
+// some goroutine holds or waits for it, so the map is bounded by in-flight
+// requests rather than by every session ever seen.
+type sessionLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// Option customises a Manager.
+type Option func(*Manager)
+
+// WithMetrics instruments the manager. Passing nil is allowed.
+func WithMetrics(mt *metrics.Metrics) Option { return func(m *Manager) { m.metrics = mt } }
+
+func NewManager(store *snapshot.Store, runner runtime.Runner, cfg Config, opts ...Option) *Manager {
+	m := &Manager{store: store, runner: runner, cfg: cfg, locks: map[string]*sessionLock{}}
+	for _, o := range opts {
+		o(m)
+	}
+	if m.metrics != nil {
+		if n, err := store.CountActiveSessions(context.Background()); err == nil {
+			m.metrics.SetActiveSessions(n)
+		}
+	}
+	return m
 }
 
 func (m *Manager) lock(id string) func() {
 	m.mu.Lock()
 	l, ok := m.locks[id]
 	if !ok {
-		l = &sync.Mutex{}
+		l = &sessionLock{}
 		m.locks[id] = l
 	}
+	l.refs++
 	m.mu.Unlock()
-	l.Lock()
-	return l.Unlock
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		m.mu.Lock()
+		if l.refs--; l.refs == 0 {
+			delete(m.locks, id)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// TrackedLocks reports how many sessions currently have a lock entry. It is
+// zero whenever no request is in flight.
+func (m *Manager) TrackedLocks() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.locks)
+}
+
+// HasLock reports whether sessionID currently has a lock entry.
+func (m *Manager) HasLock(sessionID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.locks[sessionID]
+	return ok
+}
+
+func (m *Manager) snapshot(ctx context.Context, sessionID, reason string) (snapshot.Snapshot, error) {
+	snap, err := m.store.CreateSnapshot(ctx, sessionID, reason)
+	if err == nil {
+		m.metrics.ObserveSnapshot(snap.SizeBytes)
+	}
+	return snap, err
+}
+
+// execStatus maps a runtime outcome onto the metrics label set.
+func execStatus(res runtime.Result) string {
+	switch res.Status() {
+	case "ok":
+		return metrics.StatusOK
+	case "timeout":
+		return metrics.StatusTimeout
+	case "oom":
+		return metrics.StatusOOM
+	default:
+		return metrics.StatusNonzero
+	}
 }
 
 // ---------------------------------------------------------------- create
@@ -112,7 +185,7 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateRequest) (CreateR
 			return CreateResult{}, inputErr("init_sql failed: %v", err)
 		}
 	}
-	snap, err := m.store.CreateSnapshot(ctx, sess.ID, "baseline")
+	snap, err := m.snapshot(ctx, sess.ID, "baseline")
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -122,7 +195,44 @@ func (m *Manager) CreateSession(ctx context.Context, req CreateRequest) (CreateR
 	if err != nil {
 		return CreateResult{}, err
 	}
+	m.metrics.AddActiveSessions(1)
 	return CreateResult{Session: sess, Snapshot: snap, AuditEntry: entry}, nil
+}
+
+// ---------------------------------------------------------------- delete
+
+type DeleteResult struct {
+	Session  snapshot.Session `json:"session"`
+	AuditSeq int64            `json:"audit_seq"`
+}
+
+// DeleteSession removes a session's files and marks it deleted. It waits for
+// any in-flight exec/rollback on the session to finish first. Afterwards the
+// session 404s everywhere except its audit trail, and its lock entry is gone.
+func (m *Manager) DeleteSession(ctx context.Context, sessionID string) (DeleteResult, error) {
+	if _, err := m.store.GetSession(ctx, sessionID); err != nil {
+		return DeleteResult{}, err
+	}
+	unlock := m.lock(sessionID)
+	defer unlock()
+
+	sess, delErr := m.store.DeleteSession(ctx, sessionID)
+	if delErr != nil && sess.DeletedAt == nil {
+		return DeleteResult{}, delErr // nothing changed (e.g. concurrent delete won)
+	}
+	m.metrics.AddActiveSessions(-1)
+	entry := snapshot.AuditEntry{SessionID: sessionID, Action: "session_delete", Status: "ok"}
+	if delErr != nil {
+		entry.Status, entry.Detail = "error", delErr.Error()
+	}
+	entry, auditErr := m.store.AppendAudit(context.WithoutCancel(ctx), entry)
+	if delErr != nil {
+		return DeleteResult{}, delErr
+	}
+	if auditErr != nil {
+		return DeleteResult{}, fmt.Errorf("audit: %w", auditErr)
+	}
+	return DeleteResult{Session: sess, AuditSeq: entry.Seq}, nil
 }
 
 // ------------------------------------------------------------------ exec
@@ -189,7 +299,9 @@ func (m *Manager) Exec(ctx context.Context, sessionID string, req ExecRequest) (
 	unlock := m.lock(sessionID)
 	defer unlock()
 
-	snap, err := m.store.CreateSnapshot(ctx, sessionID, "pre-exec")
+	// Re-checked under the lock (inside CreateSnapshot): a DELETE may have
+	// won the race while we waited, in which case this returns ErrNotFound.
+	snap, err := m.snapshot(ctx, sessionID, "pre-exec")
 	if err != nil {
 		return ExecResult{}, fmt.Errorf("pre-exec snapshot: %w", err)
 	}
@@ -208,15 +320,18 @@ func (m *Manager) Exec(ctx context.Context, sessionID string, req ExecRequest) (
 		Mounts: []runtime.Mount{{HostPath: m.hostPath(m.store.WorkspaceDir(sessionID)), ContainerPath: MountPath}},
 	}
 
+	start := time.Now()
 	res, runErr := m.runner.CreateAndRun(ctx, spec, limits)
 	entry := snapshot.AuditEntry{
 		SessionID: sessionID, Action: "exec", Command: string(cmdJSON), SnapshotID: snap.ID,
 	}
 	if runErr != nil {
 		entry.Status, entry.Detail = "error", runErr.Error()
+		m.metrics.ObserveExec(metrics.StatusError, time.Since(start))
 	} else {
 		code, dur := res.ExitCode, res.DurationMS
 		entry.Status, entry.ExitCode, entry.DurationMS = res.Status(), &code, &dur
+		m.metrics.ObserveExec(execStatus(res), time.Duration(res.DurationMS)*time.Millisecond)
 	}
 	// Audit even if the caller hung up: the sandbox did run.
 	entry, auditErr := m.store.AppendAudit(context.WithoutCancel(ctx), entry)
@@ -250,7 +365,7 @@ func (m *Manager) Rollback(ctx context.Context, sessionID, snapID string) (Rollb
 	if _, err := m.store.GetSnapshot(ctx, sessionID, snapID); err != nil {
 		return RollbackResult{}, err
 	}
-	safety, err := m.store.CreateSnapshot(ctx, sessionID, "pre-rollback")
+	safety, err := m.snapshot(ctx, sessionID, "pre-rollback")
 	if err != nil {
 		return RollbackResult{}, fmt.Errorf("safety snapshot: %w", err)
 	}
@@ -266,6 +381,7 @@ func (m *Manager) Rollback(ctx context.Context, sessionID, snapID string) (Rollb
 	if rbErr != nil {
 		return RollbackResult{}, rbErr
 	}
+	m.metrics.IncRollbacks()
 	if auditErr != nil {
 		return RollbackResult{}, fmt.Errorf("audit: %w", auditErr)
 	}
@@ -274,8 +390,10 @@ func (m *Manager) Rollback(ctx context.Context, sessionID, snapID string) (Rollb
 
 // ----------------------------------------------------------------- reads
 
+// Audit returns the trail for live *and* deleted sessions: history outlives
+// the data it describes.
 func (m *Manager) Audit(ctx context.Context, sessionID string) ([]snapshot.AuditEntry, error) {
-	if _, err := m.store.GetSession(ctx, sessionID); err != nil {
+	if _, err := m.store.LookupSession(ctx, sessionID); err != nil {
 		return nil, err
 	}
 	return m.store.ListAudit(ctx, sessionID)

@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"snapcage/internal/session"
-	"snapcage/internal/snapshot"
-	"snapcage/internal/testutil"
+	"github.com/Ashutosh258/SnapCage/internal/session"
+	"github.com/Ashutosh258/SnapCage/internal/snapshot"
+	"github.com/Ashutosh258/SnapCage/internal/testutil"
 )
 
 func newManager(t *testing.T) (*session.Manager, *snapshot.Store, *testutil.SQLRunner) {

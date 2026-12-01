@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"snapcage/internal/runtime"
+	"github.com/Ashutosh258/SnapCage/internal/runtime"
 
 	_ "modernc.org/sqlite"
 )
@@ -46,7 +46,9 @@ func (r *SQLRunner) CreateAndRun(ctx context.Context, spec runtime.Spec, limits 
 }
 
 // Docker returns a live Docker runner with img present, or skips the test
-// when running with -short or when no daemon is reachable.
+// when running with -short or when no daemon is reachable. With
+// SNAPCAGE_REQUIRE_DOCKER=1 (set in CI) a missing daemon fails the test
+// instead, so integration coverage can never silently disappear.
 func Docker(t *testing.T, img string) *runtime.Docker {
 	t.Helper()
 	if testing.Short() {
@@ -55,15 +57,19 @@ func Docker(t *testing.T, img string) *runtime.Docker {
 	if os.Getenv("SNAPCAGE_SKIP_DOCKER") != "" {
 		t.Skip("SNAPCAGE_SKIP_DOCKER set")
 	}
+	unavailable := t.Skipf
+	if os.Getenv("SNAPCAGE_REQUIRE_DOCKER") != "" {
+		unavailable = t.Fatalf
+	}
 	d, err := runtime.NewDocker()
 	if err != nil {
-		t.Skipf("docker client unavailable: %v", err)
+		unavailable("docker client unavailable: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := d.Ping(ctx); err != nil {
 		d.Close()
-		t.Skipf("docker daemon unreachable: %v", err)
+		unavailable("docker daemon unreachable: %v", err)
 	}
 	pullCtx, cancelPull := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancelPull()
